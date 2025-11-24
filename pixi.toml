@@ -7,7 +7,7 @@ version = "0.1.0"
 
 [tasks]
 nvim = "nvim"
-main = "python main.py"
+main = "python main.py -q"
 
 [dependencies]
 python = ">=3.14.0,<3.15"
