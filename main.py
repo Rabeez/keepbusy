@@ -2,12 +2,14 @@ import argparse
 import random
 import signal
 import threading
-import time
 from argparse import Namespace
 from signal import Signals
 from types import FrameType
 
 from Quartz import CoreGraphics
+from rich.console import Console
+
+console = Console()
 
 
 def move_mouse() -> tuple[int, int]:
@@ -36,23 +38,23 @@ def main(args: Namespace) -> None:
         ) from e
 
     if args.once:
-        if args.verbose:
-            print(f"Moved to ({x}, {y}) once.")
+        if not args.quiet:
+            console.log(f"Moved to ({x}, {y}) once.")
         return
 
-    if args.verbose:
-        print(f"Starting loop: move to <random> every {args.interval} seconds. Ctrl-C to stop.")
+    console.log(
+        f"Starting loop: moving to <random> every {args.interval} seconds. [bold red]Ctrl-C to stop[/bold red].",
+    )
 
     # Sleep-driven loop: no busy waiting
     while not stop_event.is_set():
         x, y = move_mouse()
-        if args.verbose:
-            print(f"Moved to ({x}, {y}) at {time.strftime('%H:%M:%S')}")
+        if not args.quiet:
+            console.log(f"Moved to ({x}, {y})")
         # Wait with wake-up on signal
         stop_event.wait(args.interval)
 
-    if args.verbose:
-        print("Stopped.")
+    console.log("Stopped.")
 
 
 if __name__ == "__main__":
@@ -72,10 +74,10 @@ if __name__ == "__main__":
         help="Move once and exit (for testing)",
     )
     parser.add_argument(
-        "--verbose",
-        "-v",
+        "-q",
+        "--quiet",
         action="store_true",
-        help="Print when moving",
+        help="Don't print logs when moving",
     )
     args = parser.parse_args()
 
