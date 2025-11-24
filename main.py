@@ -13,9 +13,15 @@ console = Console()
 
 
 def move_mouse() -> tuple[int, int]:
-    # Moves the cursor instantly without generating a drag/click.
     x, y = random.randint(100, 300), random.randint(100, 300)  # noqa: S311
-    CoreGraphics.CGWarpMouseCursorPosition((x, y))
+    # Post a real "mouse moved" HID event
+    evt = CoreGraphics.CGEventCreateMouseEvent(
+        None,
+        CoreGraphics.kCGEventMouseMoved,
+        (x, y),
+        0,
+    )
+    CoreGraphics.CGEventPost(CoreGraphics.kCGHIDEventTap, evt)
     return x, y
 
 
