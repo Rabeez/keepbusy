@@ -115,9 +115,10 @@ def run_awake(args: Namespace, stop_event: threading.Event) -> None:
             )
 
         if not args.no_caffeinate:
-            # -i idle, -m disk, -s system, -u user-active. NO -d: let the
-            # display sleep on lid close so the panel doesn't trap heat.
-            caffeinate_proc = subprocess.Popen([CAFFEINATE, "-imsu"])  # noqa: S603
+            # -i idle, -m disk, -u user-active. NO -s (AC-only, ignored on
+            # battery) and NO -d: let the display sleep on lid close so the
+            # panel doesn't trap heat. Works the same on battery or AC.
+            caffeinate_proc = subprocess.Popen([CAFFEINATE, "-imu"])  # noqa: S603
 
         console.log(
             "[bold green]Lid-closed keep-awake ACTIVE.[/bold green] "
