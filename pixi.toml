@@ -6,8 +6,9 @@ platforms = ["osx-arm64"]
 version = "0.1.0"
 
 [tasks]
-nvim = "nvim"
-main = "python main.py -q"
+nvim = { cmd = "nvim", description = "Open Neovim in the project" }
+busy = { cmd = "python main.py -q busy", description = "Move mouse periodically to defeat idle sleep (lid open)" }
+awake = { cmd = "python main.py -q awake", description = "Keep Mac running with lid CLOSED via pmset disablesleep; auto-off after 90 min" }
 
 [dependencies]
 python = ">=3.14.0,<3.15"

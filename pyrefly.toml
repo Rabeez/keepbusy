@@ -1,0 +1,14 @@
+# NOTE: set this to the absolute path of your Python interpreter.
+# A relative path here is resolved against the process CWD, not this file's
+# directory, so it only works when pyrefly is run from the project root.
+# If you use the project-local pixi env, that is <project>/.pixi/envs/default/bin/python
+# after running `pixi install` in this directory.
+python-interpreter-path = ".pixi/envs/default/bin/python"
+project-includes = ["."]
+
+# Import roots, in resolution order. Mirrors the sys.path bootstrapping that the
+# Databricks notebooks perform at runtime.
+search-path = ["."]
+# perform an upward search for `.gitignore`, `.ignore`, and `.git/info/exclude`, and
+# add those to `project-excludes` automatically
+use-ignore-files = true
