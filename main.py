@@ -95,6 +95,34 @@ def _set_disablesleep(value: int) -> None:
     )
 
 
+def _start_caffeinate(keep_display: bool) -> subprocess.Popen:
+    # -i idle, -m disk, -u user-active. NO -s (AC-only, ignored on battery).
+    # Add -d only when the display should stay on (prevents screensaver/lock);
+    # otherwise the panel is allowed to sleep (heat mitigation on lid close).
+    # Works the same on battery or AC.
+    flags = "-dimu" if keep_display else "-imu"
+    return subprocess.Popen([CAFFEINATE, flags])  # noqa: S603
+
+
+def run_stay(args: Namespace, stop_event: threading.Event) -> None:
+    caffeinate_proc = _start_caffeinate(args.keep_display)
+    try:
+        display = "on (no screensaver/lock)" if args.keep_display else "allowed to sleep"
+        console.log(
+            "[bold green]Idle-sleep prevention ACTIVE[/bold green] (lid open). "
+            f"Display {display}. [bold red]Ctrl-C to stop[/bold red].",
+        )
+        while not stop_event.is_set():
+            stop_event.wait(30)
+    finally:
+        caffeinate_proc.terminate()
+        try:
+            caffeinate_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            caffeinate_proc.kill()
+        console.log("Stopped.")
+
+
 def run_awake(args: Namespace, stop_event: threading.Event) -> None:
     caffeinate_proc: subprocess.Popen | None = None
     enabled = False
@@ -115,14 +143,17 @@ def run_awake(args: Namespace, stop_event: threading.Event) -> None:
             )
 
         if not args.no_caffeinate:
-            # -i idle, -m disk, -u user-active. NO -s (AC-only, ignored on
-            # battery) and NO -d: let the display sleep on lid close so the
-            # panel doesn't trap heat. Works the same on battery or AC.
-            caffeinate_proc = subprocess.Popen([CAFFEINATE, "-imu"])  # noqa: S603
+            caffeinate_proc = _start_caffeinate(args.keep_display)
 
+        display_note = (
+            "Display kept on (no screensaver/lock). "
+            if args.keep_display
+            else "Display allowed to sleep (heat mitigation on lid close). "
+        )
         console.log(
             "[bold green]Lid-closed keep-awake ACTIVE.[/bold green] "
             "Mac will not sleep (lid open or closed) until stopped. "
+            f"{display_note}"
             f"[bold]Auto-off after {AWAKE_MAX_SECONDS // 60} min.[/bold] "
             "[bold red]Ctrl-C to stop[/bold red].",
         )
@@ -195,6 +226,16 @@ def main() -> None:
         help="Move once and exit (for testing)",
     )
 
+    p_stay = sub.add_parser(
+        "stay",
+        help="Prevent idle sleep via caffeinate, no mouse movement (lid open).",
+    )
+    p_stay.add_argument(
+        "--keep-display",
+        action="store_true",
+        help="Keep the display on and unlocked (no screensaver/lock)",
+    )
+
     p_awake = sub.add_parser(
         "awake",
         help="Keep the Mac running with the lid CLOSED (pmset disablesleep).",
@@ -203,6 +244,12 @@ def main() -> None:
         "--no-caffeinate",
         action="store_true",
         help="Do not run caffeinate alongside disablesleep",
+    )
+    p_awake.add_argument(
+        "--keep-display",
+        action="store_true",
+        help="Keep the display on and unlocked (no screensaver/lock); "
+        "traps heat if the lid is closed",
     )
 
     args = parser.parse_args()
@@ -225,6 +272,8 @@ def main() -> None:
         if not shutil.which("pmset"):
             raise SystemExit("pmset not found; awake mode is macOS-only.")
         run_awake(args, stop_event)
+    elif args.mode == "stay":
+        run_stay(args, stop_event)
     else:
         run_busy(args, stop_event)
 
