@@ -13,7 +13,7 @@ Keep your Mac awake for short bursts — either with the lid open (defeat idle s
 pixi install
 ```
 
-For `awake` (lid-closed) mode, install the one-time passwordless sudoers rule for `pmset disablesleep`:
+For `awake`/`awake-display` (lid-closed) modes, install the one-time passwordless sudoers rule for `pmset disablesleep`:
 
 ```sh
 bash setup_sudoers.sh
@@ -21,23 +21,29 @@ bash setup_sudoers.sh
 
 ## Usage
 
-Keep the Mac running with the lid **closed** (auto-off after 90 min, or `Ctrl-C` to stop early):
-
 ```sh
-pixi run awake
+pixi run awake          # lid CLOSED; won't sleep at all (auto-off after 90 min)
+pixi run awake-display  # ...and keep the display on + unlocked
+pixi run busy           # lid open; jiggle the mouse to defeat idle sleep
+pixi run stay           # lid open; caffeinate, no mouse movement (display sleeps)
+pixi run stay-display   # ...and keep the display on + unlocked
 ```
 
-Keep the Mac awake with the lid **open** (moves the mouse periodically):
+All tasks stop on `Ctrl-C` and work the same on battery or AC.
 
-```sh
-pixi run busy
-```
+### What each task uses
 
-Keep the Mac awake with the lid **open**, without moving the mouse (plain `caffeinate -i`):
+| Task            | Lid    | `pmset disablesleep` | `caffeinate` | Mouse events | Display        |
+| --------------- | ------ | -------------------- | ------------ | ------------ | -------------- |
+| `awake`         | closed | ✅                   | —            | —            | sleeps         |
+| `awake-display` | closed | ✅                   | ✅ (`-dimu`) | —            | on + unlocked  |
+| `busy`          | open   | —                    | —            | ✅           | stays on       |
+| `stay`          | open   | —                    | ✅ (`-imu`)  | —            | sleeps         |
+| `stay-display`  | open   | —                    | ✅ (`-dimu`) | —            | on + unlocked  |
 
-```sh
-pixi run stay
-```
+`caffeinate` is only used to keep the **display** on; the base `awake`/`stay`
+modes don't need it. `pmset disablesleep` (the only lid-close override) needs
+the sudoers rule below.
 
 Check status / manually restore normal sleep if needed:
 
@@ -51,8 +57,8 @@ sudo pmset -a disablesleep 0    # force restore normal sleep
 `awake` mode has guardrails so a forgotten task can't run your Mac flat:
 
 - **Auto-off after 90 min** — normal sleep is restored automatically.
-- **Always restores on exit** — `Ctrl-C`/`SIGTERM` cleanly re-enables sleep and stops `caffeinate`.
-- **Display still sleeps** on lid close (heat mitigation) — only the machine stays awake.
+- **Always restores on exit** — `Ctrl-C`/`SIGTERM` cleanly re-enables sleep (and stops `caffeinate` if running).
+- **Display sleeps by default** on lid close (heat mitigation) — only the machine stays awake. Use `awake-display` to override.
 - **Scoped sudo** — the sudoers rule permits *only* `pmset disablesleep`, nothing else.
 
 If the task is killed with `kill -9` (bypasses cleanup), restore manually with `sudo pmset -a disablesleep 0`.

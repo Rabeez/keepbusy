@@ -142,8 +142,11 @@ def run_awake(args: Namespace, stop_event: threading.Event) -> None:
                 "[yellow]Warning: SleepDisabled did not read back as 1.[/yellow]",
             )
 
-        if not args.no_caffeinate:
-            caffeinate_proc = _start_caffeinate(args.keep_display)
+        # caffeinate is only needed to keep the display on/unlocked. The base
+        # awake mode relies solely on pmset disablesleep, which already blocks
+        # all sleep (lid open or closed) on battery and AC.
+        if args.keep_display:
+            caffeinate_proc = _start_caffeinate(keep_display=True)
 
         display_note = (
             "Display kept on (no screensaver/lock). "
@@ -241,14 +244,9 @@ def main() -> None:
         help="Keep the Mac running with the lid CLOSED (pmset disablesleep).",
     )
     p_awake.add_argument(
-        "--no-caffeinate",
-        action="store_true",
-        help="Do not run caffeinate alongside disablesleep",
-    )
-    p_awake.add_argument(
         "--keep-display",
         action="store_true",
-        help="Keep the display on and unlocked (no screensaver/lock); "
+        help="Keep the display on and unlocked via caffeinate (no screensaver/lock); "
         "traps heat if the lid is closed",
     )
 
