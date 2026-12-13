@@ -1,4 +1,5 @@
 import argparse
+import os
 import random
 import shutil
 import signal
@@ -6,6 +7,9 @@ import subprocess
 import threading
 import time
 from argparse import Namespace
+from collections.abc import Generator
+from contextlib import contextmanager, suppress
+from pathlib import Path
 from types import FrameType
 
 from Quartz import CoreGraphics
@@ -18,6 +22,36 @@ CAFFEINATE = "/usr/bin/caffeinate"
 
 # Safety cap: awake mode auto-restores normal sleep after this many seconds.
 AWAKE_MAX_SECONDS = 90 * 60
+
+# OmniBar reads PID files here. The recorded start time rules out reused PIDs.
+STATUS_DIR = Path.home() / "Library/Caches/keepbusy/active"
+
+
+@contextmanager
+def active_session(active: bool = True) -> Generator[None]:
+    marker = None
+    if active:
+        try:
+            pid = os.getpid()
+            started = subprocess.check_output(  # noqa: S603 — fixed executable and own PID
+                ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+                env={"LC_ALL": "C"},
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            ).strip()
+            if started:
+                STATUS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+                marker = STATUS_DIR / str(pid)
+                marker.write_text(started + "\n", encoding="utf-8")
+        except (OSError, subprocess.SubprocessError):
+            pass  # Status reporting must not interfere with sleep prevention.
+    try:
+        yield
+    finally:
+        if marker is not None:
+            with suppress(OSError):
+                marker.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -60,11 +94,12 @@ def run_busy(args: Namespace, stop_event: threading.Event) -> None:
     )
 
     # Sleep-driven loop: no busy waiting
-    while not stop_event.is_set():
-        x, y = move_mouse()
-        if not args.quiet:
-            console.log(f"Moved to ({x}, {y})")
-        stop_event.wait(args.interval)
+    with active_session():
+        while not stop_event.is_set():
+            x, y = move_mouse()
+            if not args.quiet:
+                console.log(f"Moved to ({x}, {y})")
+            stop_event.wait(args.interval)
 
     console.log("Stopped.")
 
@@ -112,8 +147,9 @@ def run_stay(args: Namespace, stop_event: threading.Event) -> None:
             "[bold green]Idle-sleep prevention ACTIVE[/bold green] (lid open). "
             f"Display {display}. [bold red]Ctrl-C to stop[/bold red].",
         )
-        while not stop_event.is_set():
-            stop_event.wait(30)
+        with active_session(caffeinate_proc.poll() is None):
+            while not stop_event.is_set() and caffeinate_proc.poll() is None:
+                stop_event.wait(30)
     finally:
         caffeinate_proc.terminate()
         try:
@@ -137,7 +173,8 @@ def run_awake(args: Namespace, stop_event: threading.Event) -> None:
                 "    bash setup_sudoers.sh\n",
             ) from e
 
-        if not _sleep_disabled():
+        sleep_disabled = _sleep_disabled()
+        if not sleep_disabled:
             console.log(
                 "[yellow]Warning: SleepDisabled did not read back as 1.[/yellow]",
             )
@@ -166,20 +203,21 @@ def run_awake(args: Namespace, stop_event: threading.Event) -> None:
         )
 
         deadline = time.monotonic() + AWAKE_MAX_SECONDS
-        while not stop_event.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                console.log(
-                    f"[yellow]Reached {AWAKE_MAX_SECONDS // 60} min limit; "
-                    "restoring normal sleep.[/yellow]",
-                )
-                break
-            stop_event.wait(min(30, remaining))
-            if not args.quiet and not _sleep_disabled():
-                console.log(
-                    "[yellow]SleepDisabled flipped off unexpectedly; re-enabling.[/yellow]",
-                )
-                _set_disablesleep(1)
+        with active_session(sleep_disabled):
+            while not stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    console.log(
+                        f"[yellow]Reached {AWAKE_MAX_SECONDS // 60} min limit; "
+                        "restoring normal sleep.[/yellow]",
+                    )
+                    break
+                stop_event.wait(min(30, remaining))
+                if not args.quiet and not _sleep_disabled():
+                    console.log(
+                        "[yellow]SleepDisabled flipped off unexpectedly; re-enabling.[/yellow]",
+                    )
+                    _set_disablesleep(1)
     finally:
         if caffeinate_proc is not None:
             caffeinate_proc.terminate()
