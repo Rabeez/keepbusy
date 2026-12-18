@@ -6,12 +6,12 @@ platforms = ["osx-arm64"]
 version = "0.1.0"
 
 [tasks]
-nvim = { cmd = "nvim", description = "Open Neovim in the project" }
-busy = { cmd = "python main.py -q busy", description = "Move mouse periodically to defeat idle sleep (lid open); display stays on" }
-stay = { cmd = "python main.py -q stay", description = "Prevent idle sleep via caffeinate, no mouse movement (lid open); display sleeps" }
-stay-display = { cmd = "python main.py -q stay --keep-display", description = "Like stay, but keep display on + unlocked (no screensaver/lock)" }
-awake = { cmd = "python main.py -q awake", description = "Keep Mac running with lid CLOSED via pmset disablesleep; auto-off after 90 min; display sleeps" }
-awake-display = { cmd = "python main.py -q awake --keep-display", description = "Like awake, but keep display on + unlocked (traps heat if lid closed)" }
+nvim = { cmd = "nvim", description = "Open Neovim." }
+busy = { cmd = "python main.py -q busy", description = "Jiggle the pointer to interrupt idle sleep (lid open)." }
+stay = { cmd = "python main.py -q stay", description = "Block idle system sleep with caffeinate (lid open). Display can sleep." }
+stay-display = { cmd = "python main.py -q stay --keep-display", description = "Block idle system and display sleep with caffeinate. Refresh desktop activity without moving the pointer." }
+awake = { cmd = "python main.py -q awake", description = "Override lid sleep with pmset for up to 90 min. Display can sleep." }
+awake-display = { cmd = "python main.py -q awake --keep-display", description = "Override lid sleep with pmset for up to 90 min. Block idle display sleep and refresh desktop activity." }
 
 [dependencies]
 python = ">=3.14.0,<3.15"

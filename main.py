@@ -1,4 +1,6 @@
 import argparse
+import fcntl
+import math
 import os
 import random
 import shutil
@@ -8,7 +10,7 @@ import threading
 import time
 from argparse import Namespace
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from types import FrameType
 
@@ -22,6 +24,8 @@ CAFFEINATE = "/usr/bin/caffeinate"
 
 # Safety cap: awake mode auto-restores normal sleep after this many seconds.
 AWAKE_MAX_SECONDS = 90 * 60
+DISPLAY_ACTIVITY_SECONDS = 5
+HEALTH_CHECK_SECONDS = 10
 
 # OmniBar reads PID files here. The recorded start time rules out reused PIDs.
 STATUS_DIR = Path.home() / "Library/Caches/keepbusy/active"
@@ -57,31 +61,57 @@ def active_session(active: bool = True) -> Generator[None]:
 # ---------------------------------------------------------------------------
 # busy mode: fake HID activity to defeat *idle* sleep (lid open).
 # ---------------------------------------------------------------------------
-def move_mouse() -> tuple[int, int]:
-    x, y = random.randint(100, 300), random.randint(100, 300)  # noqa: S311
-    # Post a real "mouse moved" HID event
-    evt = CoreGraphics.CGEventCreateMouseEvent(  # pyrefly: ignore[missing-attribute]
+def _require_gui_input() -> None:
+    if not (
+        CoreGraphics.CGPreflightPostEventAccess()  # pyrefly: ignore[missing-attribute]
+        or CoreGraphics.CGRequestPostEventAccess()  # pyrefly: ignore[missing-attribute]
+    ):
+        raise SystemExit(
+            "Cannot post macOS activity events. Grant Accessibility access to your "
+            "terminal/Python in System Settings → Privacy & Security, then retry "
+            "from the logged-in desktop session.",
+        )
+
+
+def _post_mouse_moved(point: tuple[float, float]) -> None:
+    event = CoreGraphics.CGEventCreateMouseEvent(  # pyrefly: ignore[missing-attribute]
         None,
         CoreGraphics.kCGEventMouseMoved,  # pyrefly: ignore[missing-attribute]
-        (x, y),
+        point,
         0,
     )
+    if event is None:
+        raise SystemExit("Could not create an activity event in this desktop session.")
     CoreGraphics.CGEventPost(  # pyrefly: ignore[missing-attribute]
         CoreGraphics.kCGHIDEventTap,  # pyrefly: ignore[missing-attribute]
-        evt,
+        event,
     )
+
+
+def move_mouse() -> tuple[int, int]:
+    x, y = random.randint(100, 300), random.randint(100, 300)  # noqa: S311
+    _post_mouse_moved((x, y))
     return x, y
 
 
+def _refresh_gui_activity() -> None:
+    # A display assertion doesn't reset the session's input-idle timer.
+    # Post at the current position (no click, keypress, or pointer jump).
+    idle = CoreGraphics.CGEventSourceSecondsSinceLastEventType(  # pyrefly: ignore[missing-attribute]
+        CoreGraphics.kCGEventSourceStateCombinedSessionState,  # pyrefly: ignore[missing-attribute]
+        CoreGraphics.kCGAnyInputEventType,  # pyrefly: ignore[missing-attribute]
+    )
+    if idle >= DISPLAY_ACTIVITY_SECONDS:
+        event = CoreGraphics.CGEventCreate(None)  # pyrefly: ignore[missing-attribute]
+        if event is None:
+            raise SystemExit("Could not read the pointer in this desktop session.")
+        point = CoreGraphics.CGEventGetLocation(event)  # pyrefly: ignore[missing-attribute]
+        _post_mouse_moved((point.x, point.y))
+
+
 def run_busy(args: Namespace, stop_event: threading.Event) -> None:
-    # Try a single move to trigger any permission prompts early
-    try:
-        x, y = move_mouse()
-    except Exception as e:
-        raise SystemExit(
-            "Could not move mouse. On macOS, grant Accessibility access to your "
-            "terminal/Python under System Settings → Privacy & Security → Accessibility.\n",
-        ) from e
+    _require_gui_input()
+    x, y = move_mouse()
 
     if args.once:
         if not args.quiet:
@@ -96,30 +126,31 @@ def run_busy(args: Namespace, stop_event: threading.Event) -> None:
     # Sleep-driven loop: no busy waiting
     with active_session():
         while not stop_event.is_set():
-            x, y = move_mouse()
             if not args.quiet:
                 console.log(f"Moved to ({x}, {y})")
-            stop_event.wait(args.interval)
+            if stop_event.wait(args.interval):
+                break
+            x, y = move_mouse()
 
     console.log("Stopped.")
 
 
 # ---------------------------------------------------------------------------
-# awake mode: keep Mac running with the lid CLOSED via pmset disablesleep.
-# caffeinate holds idle/disk/system assertions but NOT the display, so the
-# internal panel still sleeps when the lid shuts (heat mitigation).
+# Power assertions for lid-open idle sleep and the lid-closed pmset override.
 # ---------------------------------------------------------------------------
 def _sleep_disabled() -> bool:
     out = subprocess.run(  # noqa: S603
         [PMSET, "-g"],
         capture_output=True,
         text=True,
-        check=False,
+        check=True,
+        timeout=5,
     ).stdout
     for line in out.splitlines():
-        if "SleepDisabled" in line:
-            return line.strip().split()[-1] == "1"
-    return False
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "SleepDisabled" and fields[1] in {"0", "1"}:
+            return fields[1] == "1"
+    raise SystemExit("Could not verify SleepDisabled in pmset output.")
 
 
 def _set_disablesleep(value: int) -> None:
@@ -130,116 +161,138 @@ def _set_disablesleep(value: int) -> None:
     )
 
 
-def _start_caffeinate(keep_display: bool) -> subprocess.Popen:
-    # -i idle, -m disk, -u user-active. NO -s (AC-only, ignored on battery).
-    # Add -d only when the display should stay on (prevents screensaver/lock);
-    # otherwise the panel is allowed to sleep (heat mitigation on lid close).
-    # Works the same on battery or AC.
-    flags = "-dimu" if keep_display else "-imu"
-    return subprocess.Popen([CAFFEINATE, flags])  # noqa: S603
+@contextmanager
+def _caffeinate(keep_display: bool) -> Generator[subprocess.Popen]:
+    # -i and -d work on battery and AC. -s is AC-only, and -u alone
+    # expires after five seconds. -w also releases assertions if Python dies.
+    flags = "-di" if keep_display else "-i"
+    proc = subprocess.Popen(  # noqa: S603
+        [CAFFEINATE, flags, "-w", str(os.getpid())], start_new_session=True,
+    )
+    try:
+        yield proc
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def _check_caffeinate(proc: subprocess.Popen | None) -> None:
+    if proc is not None and (status := proc.poll()) is not None:
+        raise SystemExit(f"caffeinate exited unexpectedly (status {status}); stopping.")
+
+
+@contextmanager
+def _lid_sleep_override() -> Generator[None]:
+    # Prevent two awake tasks from toggling the same global setting.
+    lock_path = STATUS_DIR.parent / "awake.lock"
+    lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            raise SystemExit("An awake task is already running.") from e
+        if _sleep_disabled():
+            raise SystemExit(
+                "Sleep is already disabled. Check for another tool or a stale setting "
+                "before running awake. To reset it: sudo pmset -a disablesleep 0",
+            )
+        try:
+            _set_disablesleep(1)
+        except subprocess.CalledProcessError as e:
+            raise SystemExit(
+                "Could not run 'sudo pmset -a disablesleep 1' without a password. "
+                "Install the scoped sudoers rule: bash setup_sudoers.sh",
+            ) from e
+        try:
+            if not _sleep_disabled():
+                raise SystemExit("pmset did not enable SleepDisabled; stopping.")
+            yield
+        finally:
+            try:
+                _set_disablesleep(0)
+                if _sleep_disabled():
+                    raise SystemExit("SleepDisabled is still set. Run: sudo pmset -a disablesleep 0")
+            except subprocess.SubprocessError as e:
+                raise SystemExit("Could not restore sleep. Run: sudo pmset -a disablesleep 0") from e
+            console.log("Restored normal sleep (disablesleep 0).")
+
+
+def _display_note(keep_display: bool) -> str:
+    if keep_display:
+        return "Preventing idle display sleep and refreshing desktop activity."
+    return "Display follows normal sleep settings."
 
 
 def run_stay(args: Namespace, stop_event: threading.Event) -> None:
-    caffeinate_proc = _start_caffeinate(args.keep_display)
-    try:
-        display = "on (no screensaver/lock)" if args.keep_display else "allowed to sleep"
+    if args.keep_display:
+        _require_gui_input()
+    with _caffeinate(args.keep_display) as proc, active_session():
         console.log(
-            "[bold green]Idle-sleep prevention ACTIVE[/bold green] (lid open). "
-            f"Display {display}. [bold red]Ctrl-C to stop[/bold red].",
+            "[bold green]Preventing idle sleep[/bold green] (lid open). "
+            f"{_display_note(args.keep_display)} [bold red]Ctrl-C to stop[/bold red].",
         )
-        with active_session(caffeinate_proc.poll() is None):
-            while not stop_event.is_set() and caffeinate_proc.poll() is None:
-                stop_event.wait(30)
-    finally:
-        caffeinate_proc.terminate()
-        try:
-            caffeinate_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            caffeinate_proc.kill()
-        console.log("Stopped.")
+        while not stop_event.is_set():
+            _check_caffeinate(proc)
+            if args.keep_display:
+                _refresh_gui_activity()
+            stop_event.wait(DISPLAY_ACTIVITY_SECONDS if args.keep_display else HEALTH_CHECK_SECONDS)
+    console.log("Stopped.")
 
 
 def run_awake(args: Namespace, stop_event: threading.Event) -> None:
-    caffeinate_proc: subprocess.Popen | None = None
-    enabled = False
-    try:
-        try:
-            _set_disablesleep(1)
-            enabled = True
-        except subprocess.CalledProcessError as e:
-            raise SystemExit(
-                "Could not run 'sudo pmset disablesleep 1' without a password.\n"
-                "Install the scoped sudoers rule first:\n"
-                "    bash setup_sudoers.sh\n",
-            ) from e
-
-        sleep_disabled = _sleep_disabled()
-        if not sleep_disabled:
-            console.log(
-                "[yellow]Warning: SleepDisabled did not read back as 1.[/yellow]",
-            )
-
-        # caffeinate is only needed to keep the display on/unlocked. The base
-        # awake mode relies solely on pmset disablesleep, which already blocks
-        # all sleep (lid open or closed) on battery and AC.
-        if args.keep_display:
-            caffeinate_proc = _start_caffeinate(keep_display=True)
-
-        display_note = (
-            "Display kept on (no screensaver/lock). "
-            if args.keep_display
-            else "Display allowed to sleep (heat mitigation on lid close). "
-        )
+    if args.keep_display:
+        _require_gui_input()
+    power = _caffeinate(keep_display=True) if args.keep_display else nullcontext()
+    with _lid_sleep_override(), power as proc, active_session():
         console.log(
-            "[bold green]Lid-closed keep-awake ACTIVE.[/bold green] "
-            "Mac will not sleep (lid open or closed) until stopped. "
-            f"{display_note}"
+            "[bold green]Sleep override active[/bold green] (lid open or closed). "
+            f"{_display_note(args.keep_display)} "
             f"[bold]Auto-off after {AWAKE_MAX_SECONDS // 60} min.[/bold] "
             "[bold red]Ctrl-C to stop[/bold red].",
         )
         console.log(
-            "If this process is killed with -9, restore manually: "
-            "[cyan]sudo pmset -a disablesleep 0[/cyan]",
+            "If killed with -9, restore manually: [cyan]sudo pmset -a disablesleep 0[/cyan]",
         )
-
         deadline = time.monotonic() + AWAKE_MAX_SECONDS
-        with active_session(sleep_disabled):
-            while not stop_event.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    console.log(
-                        f"[yellow]Reached {AWAKE_MAX_SECONDS // 60} min limit; "
-                        "restoring normal sleep.[/yellow]",
-                    )
-                    break
-                stop_event.wait(min(30, remaining))
-                if not args.quiet and not _sleep_disabled():
-                    console.log(
-                        "[yellow]SleepDisabled flipped off unexpectedly; re-enabling.[/yellow]",
-                    )
+        next_check = time.monotonic() + HEALTH_CHECK_SECONDS
+        while not stop_event.is_set():
+            now = time.monotonic()
+            if now >= deadline:
+                console.log("[yellow]Time limit reached; restoring normal sleep.[/yellow]")
+                break
+            if now >= next_check:
+                if not _sleep_disabled():
+                    if not args.quiet:
+                        console.log("[yellow]SleepDisabled flipped off; re-enabling.[/yellow]")
                     _set_disablesleep(1)
-    finally:
-        if caffeinate_proc is not None:
-            caffeinate_proc.terminate()
-            try:
-                caffeinate_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                caffeinate_proc.kill()
-        if enabled:
-            try:
-                _set_disablesleep(0)
-                console.log("Restored normal sleep (disablesleep 0).")
-            except subprocess.CalledProcessError:
-                console.log(
-                    "[red]Failed to restore sleep. Run: sudo pmset -a disablesleep 0[/red]",
-                )
-        console.log("Stopped.")
+                    if not _sleep_disabled():
+                        raise SystemExit("Could not re-enable SleepDisabled; stopping.")
+                next_check = now + HEALTH_CHECK_SECONDS
+            _check_caffeinate(proc)
+            delay = min(deadline, next_check) - time.monotonic()
+            if args.keep_display:
+                _refresh_gui_activity()
+                delay = min(delay, DISPLAY_ACTIVITY_SECONDS)
+            stop_event.wait(max(0, delay))
+    console.log("Stopped.")
+
+
+def _positive_seconds(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("interval must be a finite positive number of seconds")
+    return value
 
 
 # ---------------------------------------------------------------------------
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Keep a macOS machine awake — lid open (busy) or lid closed (awake).",
+        description="Keep a Mac awake on battery or AC, with optional display protection.",
     )
     parser.add_argument(
         "-q",
@@ -257,7 +310,7 @@ def main() -> None:
     p_busy.add_argument(
         "--interval",
         "-i",
-        type=float,
+        type=_positive_seconds,
         default=default_step,
         help=f"Seconds between moves (default: {default_step:.1f})",
     )
@@ -274,18 +327,17 @@ def main() -> None:
     p_stay.add_argument(
         "--keep-display",
         action="store_true",
-        help="Keep the display on and unlocked (no screensaver/lock)",
+        help="Add a display assertion and refresh idle activity at the current pointer position.",
     )
 
     p_awake = sub.add_parser(
         "awake",
-        help="Keep the Mac running with the lid CLOSED (pmset disablesleep).",
+        help="Override lid sleep with pmset disablesleep for up to 90 minutes.",
     )
     p_awake.add_argument(
         "--keep-display",
         action="store_true",
-        help="Keep the display on and unlocked via caffeinate (no screensaver/lock); "
-        "traps heat if the lid is closed",
+        help="Add a display assertion and refresh idle activity. Use with the lid open when possible.",
     )
 
     args = parser.parse_args()
@@ -298,7 +350,7 @@ def main() -> None:
 
     stop_event = threading.Event()
 
-    def _stop(signum: int, frame: FrameType | None) -> None:  # noqa: ARG001
+    def _stop(_signum: int, _frame: FrameType | None) -> None:
         stop_event.set()
 
     signal.signal(signal.SIGINT, _stop)

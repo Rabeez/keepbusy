@@ -1,65 +1,43 @@
 # keepbusy
 
-Keep your Mac awake for short bursts — either with the lid open (defeat idle sleep) or with the lid **closed** on battery, no external display needed. Handy for letting LLM agents, builds, or downloads keep running while you step away.
+Keep an Apple Silicon Mac awake on battery or AC. Use a lid-open task to prevent idle sleep, or an `awake` task to keep work running with the lid closed.
 
-## Dependencies
-
-- macOS on Apple Silicon
-- [pixi](https://pixi.sh)
-
-## Install
+## Set up
 
 ```sh
 pixi install
 ```
 
-For `awake`/`awake-display` (lid-closed) modes, install the one-time passwordless sudoers rule for `pmset disablesleep`:
+For `awake` and `awake-display`, install the one-time passwordless sudoers rule for `pmset disablesleep`:
 
 ```sh
 bash setup_sudoers.sh
 ```
 
-## Usage
+Run `busy` and the `-display` tasks from your logged-in desktop session. If prompted, grant your terminal or Python **Accessibility** access in System Settings → Privacy & Security, then rerun the task.
+
+## Choose a task
+
+| Command | How it works |
+| --- | --- |
+| `pixi run busy` | Moves the pointer every two minutes to interrupt idle sleep. Keep the lid open; shorten the interval if your idle timeout is shorter. |
+| `pixi run stay` | Uses `caffeinate -i` to block idle system sleep with the lid open. The display follows normal settings. |
+| `pixi run stay-display` | Uses `caffeinate -di` to block idle system and display sleep with the lid open. Refreshes desktop activity to prevent idle locking without moving the pointer. |
+| `pixi run awake` | Uses `pmset disablesleep` to override lid sleep for up to 90 minutes. The display follows normal settings. |
+| `pixi run awake-display` | Adds the same display assertion and activity refresh as `stay-display` to the 90-minute lid-sleep override. |
+| `pixi run nvim` | Opens Neovim. |
+
+Stop a keep-awake task with `Ctrl-C`. The `-display` tasks prevent **idle** display sleep and refresh GUI activity; they do not unlock an already locked session or override a manual lock or enforced lock policy. Use `stay-display` for an open lid if you need more than 90 minutes. Use `awake` rather than `awake-display` when the lid is closed and you don't need the display; a closed Mac can build up heat.
+
+## Check and recover
 
 ```sh
-pixi run awake          # lid CLOSED; won't sleep at all (auto-off after 90 min)
-pixi run awake-display  # ...and keep the display on + unlocked
-pixi run busy           # lid open; jiggle the mouse to defeat idle sleep
-pixi run stay           # lid open; caffeinate, no mouse movement (display sleeps)
-pixi run stay-display   # ...and keep the display on + unlocked
+pmset -g assertions             # look for caffeinate under PreventUserIdleDisplaySleep
+pmset -g | grep SleepDisabled   # 1 = lid-sleep override enabled
 ```
 
-All tasks stop on `Ctrl-C` and work the same on battery or AC.
-
-### What each task uses
-
-| Task            | Lid    | `pmset disablesleep` | `caffeinate` | Mouse events | Display        |
-| --------------- | ------ | -------------------- | ------------ | ------------ | -------------- |
-| `awake`         | closed | ✅                   | —            | —            | sleeps         |
-| `awake-display` | closed | ✅                   | ✅ (`-dimu`) | —            | on + unlocked  |
-| `busy`          | open   | —                    | —            | ✅           | stays on       |
-| `stay`          | open   | —                    | ✅ (`-imu`)  | —            | sleeps         |
-| `stay-display`  | open   | —                    | ✅ (`-dimu`) | —            | on + unlocked  |
-
-`caffeinate` is only used to keep the **display** on; the base `awake`/`stay`
-modes don't need it. `pmset disablesleep` (the only lid-close override) needs
-the sudoers rule below.
-
-Check status / manually restore normal sleep if needed:
+The `awake` tasks restore normal sleep on clean exit, `Ctrl-C`, `SIGTERM`, or after 90 minutes. Only one can run at a time. If sleep was already disabled, they refuse to take over. If an `awake` task was force-killed or crashed without cleanup, first confirm no `awake` task is still running, then reset the setting:
 
 ```sh
-pmset -g | grep SleepDisabled   # "1" = awake mode active
-sudo pmset -a disablesleep 0    # force restore normal sleep
+sudo pmset -a disablesleep 0
 ```
-
-## Safety
-
-`awake` mode has guardrails so a forgotten task can't run your Mac flat:
-
-- **Auto-off after 90 min** — normal sleep is restored automatically.
-- **Always restores on exit** — `Ctrl-C`/`SIGTERM` cleanly re-enables sleep (and stops `caffeinate` if running).
-- **Display sleeps by default** on lid close (heat mitigation) — only the machine stays awake. Use `awake-display` to override.
-- **Scoped sudo** — the sudoers rule permits *only* `pmset disablesleep`, nothing else.
-
-If the task is killed with `kill -9` (bypasses cleanup), restore manually with `sudo pmset -a disablesleep 0`.
-
